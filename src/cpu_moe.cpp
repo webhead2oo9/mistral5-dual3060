@@ -1,22 +1,69 @@
 #include "cpu_moe.h"
 
 #include <immintrin.h>
-#include <intrin.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#include <intrin.h>
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cpuid.h>
+#include <fstream>
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#endif
 
 namespace mistral5 {
 
 namespace {
+
+void* aligned_alloc64(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64;
+#ifdef _WIN32
+    return _aligned_malloc(nbytes, 64);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 64, nbytes) != 0) return nullptr;
+    return p;
+#endif
+}
+
+void aligned_free64(void* p) {
+    if (!p) return;
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+void pin_current_thread(int cpu_id) {
+    if (cpu_id < 0) return;
+#ifdef _WIN32
+    if (cpu_id < 64) {
+        SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1ULL) << cpu_id);
+    }
+#else
+    if (cpu_id < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cpu_id, &set);
+        pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+    }
+#endif
+}
 
 struct CpuIsaInfo {
     bool avx512_f    = false;
@@ -26,6 +73,7 @@ struct CpuIsaInfo {
 
 CpuIsaInfo detect_cpu_isa() {
     CpuIsaInfo info;
+#ifdef _WIN32
     int r[4] = {0, 0, 0, 0};
     __cpuid(r, 0);
     if (r[0] < 7) return info;
@@ -39,25 +87,41 @@ CpuIsaInfo detect_cpu_isa() {
     info.avx512_f    = (r[1] & (1 << 16)) != 0;
     info.avx512_bw   = (r[1] & (1 << 30)) != 0;
     info.avx512_vnni = (r[2] & (1 << 11)) != 0;
+#else
+    unsigned int a = 0, b = 0, c = 0, d = 0;
+    if (__get_cpuid_max(0, nullptr) < 7) return info;
+    __cpuid_count(1, 0, a, b, c, d);
+    const bool osxsave = (c & (1u << 27)) != 0;
+    if (!osxsave) return info;
+    uint32_t xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    const uint64_t xcr0 = ((uint64_t)xhi << 32) | xlo;
+    if ((xcr0 & 0xE6ULL) != 0xE6ULL) return info;
+    __cpuid_count(7, 0, a, b, c, d);
+    info.avx512_f    = (b & (1u << 16)) != 0;
+    info.avx512_bw   = (b & (1u << 30)) != 0;
+    info.avx512_vnni = (c & (1u << 11)) != 0;
+#endif
     return info;
 }
 
 struct CpuTopology {
     int n_phys    = 0;
     int n_logical = 0;
-    std::vector<DWORD_PTR> ordered_masks; // primary logical CPU per physical core first, then HT siblings
+    std::vector<int> ordered_cpus; // primary logical CPU per physical core first, then HT siblings
 };
 
 CpuTopology detect_cpu_topology() {
     CpuTopology topo;
+#ifdef _WIN32
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (len > 0) {
         std::vector<uint8_t> buf(len);
         if (GetLogicalProcessorInformationEx(RelationProcessorCore,
                 reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
-            std::vector<DWORD_PTR> primaries;
-            std::vector<DWORD_PTR> siblings;
+            std::vector<int> primaries;
+            std::vector<int> siblings;
             size_t off = 0;
             while (off < len) {
                 auto* rec = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
@@ -67,28 +131,58 @@ CpuTopology detect_cpu_topology() {
                         ++topo.n_phys;
                         DWORD_PTR m = gm.Mask;
                         bool first = true;
-                        while (m) {
-                            DWORD_PTR bit = m & (~m + 1);
-                            m ^= bit;
-                            ++topo.n_logical;
-                            if (first) { primaries.push_back(bit); first = false; }
-                            else       { siblings.push_back(bit); }
+                        for (int bit = 0; bit < 64 && m; ++bit) {
+                            if (m & (DWORD_PTR(1ULL) << bit)) {
+                                m ^= (DWORD_PTR(1ULL) << bit);
+                                ++topo.n_logical;
+                                if (first) { primaries.push_back(bit); first = false; }
+                                else       { siblings.push_back(bit); }
+                            }
                         }
                     }
                 }
                 off += rec->Size;
             }
-            topo.ordered_masks.reserve(primaries.size() + siblings.size());
-            topo.ordered_masks.insert(topo.ordered_masks.end(), primaries.begin(), primaries.end());
-            topo.ordered_masks.insert(topo.ordered_masks.end(), siblings.begin(), siblings.end());
+            topo.ordered_cpus.reserve(primaries.size() + siblings.size());
+            topo.ordered_cpus.insert(topo.ordered_cpus.end(), primaries.begin(), primaries.end());
+            topo.ordered_cpus.insert(topo.ordered_cpus.end(), siblings.begin(), siblings.end());
         }
     }
-    if (topo.ordered_masks.empty()) {
+#else
+    long nconf = sysconf(_SC_NPROCESSORS_ONLN);
+    int n_onln = (nconf > 0) ? (int)nconf : (int)std::max(1u, std::thread::hardware_concurrency());
+    std::map<std::pair<int, int>, std::vector<int>> cores;
+    for (int cpu = 0; cpu < n_onln; ++cpu) {
+        int pkg = 0, cid = cpu;
+        std::ifstream fp("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
+        std::ifstream fc("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
+        if (fp && fc && (fp >> pkg) && (fc >> cid)) {
+            cores[{pkg, cid}].push_back(cpu);
+        }
+    }
+    if (!cores.empty()) {
+        std::vector<int> primaries;
+        std::vector<int> siblings;
+        for (auto& kv : cores) {
+            auto& v = kv.second;
+            std::sort(v.begin(), v.end());
+            ++topo.n_phys;
+            for (size_t i = 0; i < v.size(); ++i) {
+                ++topo.n_logical;
+                if (i == 0) primaries.push_back(v[i]);
+                else        siblings.push_back(v[i]);
+            }
+        }
+        topo.ordered_cpus.reserve(primaries.size() + siblings.size());
+        topo.ordered_cpus.insert(topo.ordered_cpus.end(), primaries.begin(), primaries.end());
+        topo.ordered_cpus.insert(topo.ordered_cpus.end(), siblings.begin(), siblings.end());
+    }
+#endif
+    if (topo.ordered_cpus.empty()) {
         int hc = (int)std::max(1u, std::thread::hardware_concurrency());
         topo.n_logical = hc;
         topo.n_phys    = std::max(1, hc / 2);
-        int cap = std::min(hc, 64);
-        for (int i = 0; i < cap; ++i) topo.ordered_masks.push_back(1ULL << i);
+        for (int i = 0; i < hc; ++i) topo.ordered_cpus.push_back(i);
     }
     return topo;
 }
@@ -152,8 +246,39 @@ static inline void quantize_act_packed4(const float* __restrict x, int len, QAct
     }
 }
 
-template <bool UseVnni>
-static inline void mxfp4_matvec_4rows_impl(
+static inline __m128i lane4_sum_512(const __m512i v) {
+    __m128i a0 = _mm512_extracti32x4_epi32(v, 0);
+    __m128i a1 = _mm512_extracti32x4_epi32(v, 1);
+    __m128i a2 = _mm512_extracti32x4_epi32(v, 2);
+    __m128i a3 = _mm512_extracti32x4_epi32(v, 3);
+    __m128i t0 = _mm_hadd_epi32(a0, a1);
+    __m128i t1 = _mm_hadd_epi32(a2, a3);
+    return _mm_hadd_epi32(t0, t1);
+}
+
+static inline __m128 ue8m0x4_to_ps(const uint8_t* sp) {
+    uint32_t raw;
+    std::memcpy(&raw, sp, 4);
+    __m128i b  = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
+    __m128i sh = _mm_slli_epi32(b, 23);
+    return _mm_castsi128_ps(sh);
+}
+
+static inline float hsum4_ps(__m128 v) {
+    __m128 shuf = _mm_movehdup_ps(v);
+    __m128 sums = _mm_add_ps(v, shuf);
+    shuf = _mm_movehl_ps(shuf, sums);
+    sums = _mm_add_ss(sums, shuf);
+    return _mm_cvtss_f32(sums);
+}
+
+// Skylake-W / Xeon W-2155 path (AVX-512BW only, ZERO VNNI instructions emitted!):
+// we, wo in [0..24], xe, xo in [-127..127] => maddubs in [-6096..6096],
+// pe + po in [-12192..12192] (zero int16 saturation); 100% bit-identical to VNNI.
+#if defined(__GNUC__) && !defined(_MSC_VER)
+__attribute__((noinline))
+#endif
+static void mxfp4_matvec_4rows_bw(
     const uint8_t* __restrict codes,
     const uint8_t* __restrict scales,
     const QActPacked4* __restrict xq,
@@ -184,24 +309,6 @@ static inline void mxfp4_matvec_4rows_impl(
     __m128 acc2 = _mm_setzero_ps();
     __m128 acc3 = _mm_setzero_ps();
 
-    auto lane4_sum = [](const __m512i v) -> __m128i {
-        __m128i a0 = _mm512_extracti32x4_epi32(v, 0);
-        __m128i a1 = _mm512_extracti32x4_epi32(v, 1);
-        __m128i a2 = _mm512_extracti32x4_epi32(v, 2);
-        __m128i a3 = _mm512_extracti32x4_epi32(v, 3);
-        __m128i t0 = _mm_hadd_epi32(a0, a1);
-        __m128i t1 = _mm_hadd_epi32(a2, a3);
-        return _mm_hadd_epi32(t0, t1);
-    };
-
-    auto ue8m0x4_to_ps = [](const uint8_t* sp) -> __m128 {
-        uint32_t raw;
-        std::memcpy(&raw, sp, 4);
-        __m128i b  = _mm_cvtepu8_epi32(_mm_cvtsi32_si128((int)raw));
-        __m128i sh = _mm_slli_epi32(b, 23);
-        return _mm_castsi128_ps(sh);
-    };
-
     for (int g = 0; g < ng; ++g) {
         const __m512i xe    = _mm512_load_si512(xq[g].even);
         const __m512i xo    = _mm512_load_si512(xq[g].odd);
@@ -214,19 +321,10 @@ static inline void mxfp4_matvec_4rows_impl(
             __m512i hi  = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_lo);
             __m512i we  = _mm512_shuffle_epi8(lut, lo);
             __m512i wo  = _mm512_shuffle_epi8(lut, hi);
-            __m512i dot;
-            if constexpr (UseVnni) {
-                dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), we, xe);
-                dot = _mm512_dpbusd_epi32(dot, wo, xo);
-            } else {
-                // Exact Skylake-W (AVX-512BW, no VNNI) dot product:
-                // we, wo in [0..24], xe, xo in [-127..127] => maddubs in [-6096..6096],
-                // pe + po in [-12192..12192] (never saturates int16); bit-identical to VNNI.
-                __m512i pe = _mm512_maddubs_epi16(we, xe);
-                __m512i po = _mm512_maddubs_epi16(wo, xo);
-                dot = _mm512_madd_epi16(_mm512_add_epi16(pe, po), ones16);
-            }
-            __m128i s4  = _mm_sub_epi32(lane4_sum(dot), xbias);
+            __m512i pe  = _mm512_maddubs_epi16(we, xe);
+            __m512i po  = _mm512_maddubs_epi16(wo, xo);
+            __m512i dot = _mm512_madd_epi16(_mm512_add_epi16(pe, po), ones16);
+            __m128i s4  = _mm_sub_epi32(lane4_sum_512(dot), xbias);
             __m128  sc  = _mm_mul_ps(xsc, ue8m0x4_to_ps(sp + g * 4));
             acc         = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), sc, acc);
         };
@@ -237,18 +335,73 @@ static inline void mxfp4_matvec_4rows_impl(
         do_row(c3, s3, acc3);
     }
 
-    auto hsum4 = [](__m128 v) -> float {
-        __m128 shuf = _mm_movehdup_ps(v);
-        __m128 sums = _mm_add_ps(v, shuf);
-        shuf = _mm_movehl_ps(shuf, sums);
-        sums = _mm_add_ss(sums, shuf);
-        return _mm_cvtss_f32(sums);
-    };
+    out4[0] = hsum4_ps(acc0);
+    out4[1] = hsum4_ps(acc1);
+    out4[2] = hsum4_ps(acc2);
+    out4[3] = hsum4_ps(acc3);
+}
 
-    out4[0] = hsum4(acc0);
-    out4[1] = hsum4(acc1);
-    out4[2] = hsum4(acc2);
-    out4[3] = hsum4(acc3);
+// AVX-512 VNNI path (isolated target attribute on GCC so VNNI is NEVER emitted outside this function!)
+#if defined(__GNUC__) && !defined(_MSC_VER)
+__attribute__((noinline, target("avx512f,avx512bw,avx512vl,avx512vnni,fma")))
+#endif
+static void mxfp4_matvec_4rows_vnni(
+    const uint8_t* __restrict codes,
+    const uint8_t* __restrict scales,
+    const QActPacked4* __restrict xq,
+    int in_dim,
+    int row0,
+    float* __restrict out4)
+{
+    const int ng = in_dim / 128;
+    const size_t code_stride  = (size_t)(in_dim / 2);
+    const size_t scale_stride = (size_t)(in_dim / 32);
+
+    const __m512i lut     = _mm512_load_si512(kE2M1U8Bias12);
+    const __m512i mask_lo = _mm512_set1_epi8(0x0F);
+
+    const uint8_t* c0 = codes + (size_t)(row0 + 0) * code_stride;
+    const uint8_t* c1 = codes + (size_t)(row0 + 1) * code_stride;
+    const uint8_t* c2 = codes + (size_t)(row0 + 2) * code_stride;
+    const uint8_t* c3 = codes + (size_t)(row0 + 3) * code_stride;
+
+    const uint8_t* s0 = scales + (size_t)(row0 + 0) * scale_stride;
+    const uint8_t* s1 = scales + (size_t)(row0 + 1) * scale_stride;
+    const uint8_t* s2 = scales + (size_t)(row0 + 2) * scale_stride;
+    const uint8_t* s3 = scales + (size_t)(row0 + 3) * scale_stride;
+
+    __m128 acc0 = _mm_setzero_ps();
+    __m128 acc1 = _mm_setzero_ps();
+    __m128 acc2 = _mm_setzero_ps();
+    __m128 acc3 = _mm_setzero_ps();
+
+    for (int g = 0; g < ng; ++g) {
+        const __m512i xe    = _mm512_load_si512(xq[g].even);
+        const __m512i xo    = _mm512_load_si512(xq[g].odd);
+        const __m128  xsc   = _mm_load_ps(xq[g].scale);
+        const __m128i xbias = _mm_load_si128((const __m128i*)xq[g].bias12);
+
+        const uint8_t* cps[4] = {c0, c1, c2, c3};
+        const uint8_t* sps[4] = {s0, s1, s2, s3};
+        __m128* accs[4] = {&acc0, &acc1, &acc2, &acc3};
+        for (int r = 0; r < 4; ++r) {
+            __m512i raw = _mm512_loadu_si512(cps[r] + g * 64);
+            __m512i lo  = _mm512_and_si512(raw, mask_lo);
+            __m512i hi  = _mm512_and_si512(_mm512_srli_epi16(raw, 4), mask_lo);
+            __m512i we  = _mm512_shuffle_epi8(lut, lo);
+            __m512i wo  = _mm512_shuffle_epi8(lut, hi);
+            __m512i dot = _mm512_dpbusd_epi32(_mm512_setzero_si512(), we, xe);
+            dot         = _mm512_dpbusd_epi32(dot, wo, xo);
+            __m128i s4  = _mm_sub_epi32(lane4_sum_512(dot), xbias);
+            __m128  sc  = _mm_mul_ps(xsc, ue8m0x4_to_ps(sps[r] + g * 4));
+            *accs[r]    = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), sc, *accs[r]);
+        }
+    }
+
+    out4[0] = hsum4_ps(acc0);
+    out4[1] = hsum4_ps(acc1);
+    out4[2] = hsum4_ps(acc2);
+    out4[3] = hsum4_ps(acc3);
 }
 
 static inline void mxfp4_matvec_4rows(
@@ -261,9 +414,9 @@ static inline void mxfp4_matvec_4rows(
     bool use_vnni)
 {
     if (use_vnni) {
-        mxfp4_matvec_4rows_impl<true>(codes, scales, xq, in_dim, row0, out4);
+        mxfp4_matvec_4rows_vnni(codes, scales, xq, in_dim, row0, out4);
     } else {
-        mxfp4_matvec_4rows_impl<false>(codes, scales, xq, in_dim, row0, out4);
+        mxfp4_matvec_4rows_bw(codes, scales, xq, in_dim, row0, out4);
     }
 }
 
@@ -328,10 +481,10 @@ void CpuMoEWorker::start(const uint8_t* ram_pool,
                 n_threads_, topo.n_phys, topo.n_logical,
                 use_vnni_ ? "AVX-512 VNNI" : "AVX-512BW (Skylake-W / no-VNNI)");
 
-    partial_out_ = (float*)_aligned_malloc((size_t)n_threads_ * kMaxBatchT * ld_ * sizeof(float), 64);
-    mid_buf_     = (float*)_aligned_malloc((size_t)kMaxBatchTopK * fe_ * sizeof(float), 64);
-    mid_q_       = _aligned_malloc((size_t)kMaxBatchTopK * (fe_ / 128) * sizeof(QActPacked4), 64);
-    cur_xq_      = _aligned_malloc((size_t)kMaxBatchT * (ld_ / 128) * sizeof(QActPacked4), 64);
+    partial_out_ = (float*)aligned_alloc64((size_t)n_threads_ * kMaxBatchT * ld_ * sizeof(float));
+    mid_buf_     = (float*)aligned_alloc64((size_t)kMaxBatchTopK * fe_ * sizeof(float));
+    mid_q_       = aligned_alloc64((size_t)kMaxBatchTopK * (fe_ / 128) * sizeof(QActPacked4));
+    cur_xq_      = aligned_alloc64((size_t)kMaxBatchT * (ld_ / 128) * sizeof(QActPacked4));
     if (!partial_out_ || !mid_buf_ || !mid_q_ || !cur_xq_) {
         shutdown();
         throw std::bad_alloc();
@@ -340,12 +493,12 @@ void CpuMoEWorker::start(const uint8_t* ram_pool,
     stop_.store(false, std::memory_order_release);
     job_gen_.store(0, std::memory_order_release);
 
-    const auto masks = topo.ordered_masks;
+    const auto cpus = topo.ordered_cpus;
     workers_.reserve((size_t)(n_threads_ - 1));
     for (int t = 1; t < n_threads_; ++t) {
-        DWORD_PTR mask = masks[(size_t)t % masks.size()];
-        workers_.emplace_back([this, t, mask]() {
-            SetThreadAffinityMask(GetCurrentThread(), mask);
+        int cpu_id = cpus[(size_t)t % cpus.size()];
+        workers_.emplace_back([this, t, cpu_id]() {
+            pin_current_thread(cpu_id);
             uint64_t seen = 0;
             while (!stop_.load(std::memory_order_relaxed)) {
                 uint64_t g = job_gen_.load(std::memory_order_acquire);
@@ -363,9 +516,9 @@ void CpuMoEWorker::start(const uint8_t* ram_pool,
 
     if (slot_) {
         watching_.store(true, std::memory_order_release);
-        DWORD_PTR wmask = masks[0];
-        watcher_ = std::thread([this, wmask]() {
-            SetThreadAffinityMask(GetCurrentThread(), wmask);
+        int wcpu = cpus[0];
+        watcher_ = std::thread([this, wcpu]() {
+            pin_current_thread(wcpu);
             uint32_t seen_seq = 0;
             uint64_t seen_pf  = 0;
             while (!stop_.load(std::memory_order_relaxed)) {
@@ -434,12 +587,12 @@ void CpuMoEWorker::shutdown() {
     for (auto& w : workers_) if (w.joinable()) w.join();
     workers_.clear();
     slot_ = nullptr;
-    if (partial_out_) { _aligned_free(partial_out_); partial_out_ = nullptr; }
-    if (mid_buf_)     { _aligned_free(mid_buf_);     mid_buf_     = nullptr; }
-    if (mid_q_)       { _aligned_free(mid_q_);       mid_q_       = nullptr; }
-    if (cur_xq_)      { _aligned_free(cur_xq_);      cur_xq_      = nullptr; }
-    if (pf_xq_)       { _aligned_free(pf_xq_);       pf_xq_       = nullptr; pf_xq_cap_ = 0; }
-    if (pf_partial_)  { _aligned_free(pf_partial_);  pf_partial_  = nullptr; pf_partial_cap_ = 0; }
+    if (partial_out_) { aligned_free64(partial_out_); partial_out_ = nullptr; }
+    if (mid_buf_)     { aligned_free64(mid_buf_);     mid_buf_     = nullptr; }
+    if (mid_q_)       { aligned_free64(mid_q_);       mid_q_       = nullptr; }
+    if (cur_xq_)      { aligned_free64(cur_xq_);      cur_xq_      = nullptr; }
+    if (pf_xq_)       { aligned_free64(pf_xq_);       pf_xq_       = nullptr; pf_xq_cap_ = 0; }
+    if (pf_partial_)  { aligned_free64(pf_partial_);  pf_partial_  = nullptr; pf_partial_cap_ = 0; }
 }
 
 static inline __m512 fast_clamped_sqrelu_ps(__m512 x, float clamp_val, float inv_clamp) {
@@ -695,17 +848,17 @@ void CpuMoEWorker::run_prefill_async(const PrefillExpertJob* jobs, int n_jobs,
 {
     size_t need_xq = (size_t)T * (ld_ / 128) * sizeof(QActPacked4);
     if (need_xq > pf_xq_cap_) {
-        void* p = _aligned_malloc(need_xq, 64);
+        void* p = aligned_alloc64(need_xq);
         if (!p) throw std::bad_alloc();
-        if (pf_xq_) _aligned_free(pf_xq_);
+        if (pf_xq_) aligned_free64(pf_xq_);
         pf_xq_ = p;
         pf_xq_cap_ = need_xq;
     }
     size_t need_part = (size_t)n_threads_ * T * ld_ * sizeof(float);
     if (need_part > pf_partial_cap_) {
-        float* p = (float*)_aligned_malloc(need_part, 64);
+        float* p = (float*)aligned_alloc64(need_part);
         if (!p) throw std::bad_alloc();
-        if (pf_partial_) _aligned_free(pf_partial_);
+        if (pf_partial_) aligned_free64(pf_partial_);
         pf_partial_ = p;
         pf_partial_cap_ = need_part;
     }

@@ -2,10 +2,17 @@
 #include "common.h"
 #include "json.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -26,6 +33,7 @@ static StDtype parse_dtype(const std::string& s) {
     return StDtype::Unknown;
 }
 
+#ifdef _WIN32
 static void pread_exact(HANDLE h, uint64_t offset, void* dst, uint64_t nbytes, const char* path) {
     uint8_t* p = (uint8_t*)dst;
     uint64_t left = nbytes;
@@ -58,6 +66,35 @@ SafetensorsSet::~SafetensorsSet() {
         }
     }
 }
+#else
+static void pread_exact(int fd, uint64_t offset, void* dst, uint64_t nbytes, const char* path) {
+    uint8_t* p = (uint8_t*)dst;
+    uint64_t left = nbytes;
+    uint64_t pos = offset;
+    while (left > 0) {
+        size_t chunk = (left > (1ULL << 30)) ? (1ULL << 30) : (size_t)left;
+        ssize_t got = ::pread(fd, p, chunk, static_cast<off_t>(pos));
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error(strfmt("pread failed on %s at offset %llu (%s)",
+                                            path, (unsigned long long)pos, std::strerror(errno)));
+        }
+        if (got == 0) {
+            throw std::runtime_error(strfmt("unexpected EOF on %s at offset %llu",
+                                            path, (unsigned long long)pos));
+        }
+        p += got;
+        pos += (uint64_t)got;
+        left -= (uint64_t)got;
+    }
+}
+
+SafetensorsSet::~SafetensorsSet() {
+    for (auto& s : shards_) {
+        if (s.fd >= 0) ::close(s.fd);
+    }
+}
+#endif
 
 void SafetensorsSet::open_dir(const std::string& model_dir) {
     std::vector<std::string> files;
@@ -75,6 +112,7 @@ void SafetensorsSet::open_dir(const std::string& model_dir) {
 
     shards_.reserve(files.size());
     for (const auto& fpath : files) {
+#ifdef _WIN32
         std::wstring wpath = fs::path(fpath).wstring();
         HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
@@ -86,6 +124,25 @@ void SafetensorsSet::open_dir(const std::string& model_dir) {
         GetFileSizeEx(h, &sz);
         int idx = (int)shards_.size();
         shards_.push_back({fpath, (void*)h, (uint64_t)sz.QuadPart});
+#else
+        int fd = ::open(fpath.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error(strfmt("open failed for %s (%s)",
+                                            fpath.c_str(), std::strerror(errno)));
+        }
+        struct stat st{};
+        if (::fstat(fd, &st) != 0) {
+            int e = errno;
+            ::close(fd);
+            throw std::runtime_error(strfmt("fstat failed for %s (%s)",
+                                            fpath.c_str(), std::strerror(e)));
+        }
+#ifdef POSIX_FADV_RANDOM
+        ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+        int idx = (int)shards_.size();
+        shards_.push_back({fpath, fd, (uint64_t)st.st_size});
+#endif
         parse_shard_header(idx);
     }
 }
@@ -93,13 +150,21 @@ void SafetensorsSet::open_dir(const std::string& model_dir) {
 void SafetensorsSet::parse_shard_header(int shard_idx) {
     const auto& sh = shards_[shard_idx];
     uint64_t hdr_len = 0;
+#ifdef _WIN32
     pread_exact((HANDLE)sh.handle, 0, &hdr_len, 8, sh.path.c_str());
+#else
+    pread_exact(sh.fd, 0, &hdr_len, 8, sh.path.c_str());
+#endif
     if (hdr_len == 0 || hdr_len > 256ULL * 1024 * 1024) {
         throw std::runtime_error(strfmt("invalid safetensors header length %llu in %s",
                                         (unsigned long long)hdr_len, sh.path.c_str()));
     }
     std::string hdr_str(hdr_len, '\0');
+#ifdef _WIN32
     pread_exact((HANDLE)sh.handle, 8, hdr_str.data(), hdr_len, sh.path.c_str());
+#else
+    pread_exact(sh.fd, 8, hdr_str.data(), hdr_len, sh.path.c_str());
+#endif
 
     Json j;
     std::string err;
@@ -176,7 +241,11 @@ void SafetensorsSet::read_raw(const StTensorInfo& info, void* dst, size_t max_by
                                         info.name.c_str(), (unsigned long long)info.nbytes, max_bytes));
     }
     const auto& sh = shards_[info.shard_idx];
+#ifdef _WIN32
     pread_exact((HANDLE)sh.handle, info.file_offset, dst, info.nbytes, sh.path.c_str());
+#else
+    pread_exact(sh.fd, info.file_offset, dst, info.nbytes, sh.path.c_str());
+#endif
 }
 
 std::vector<float> SafetensorsSet::read_as_f32(const std::string& name) const {

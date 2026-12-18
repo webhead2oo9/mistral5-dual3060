@@ -68,7 +68,11 @@ public:
 private:
     struct Shard {
         std::string path;
+#ifdef _WIN32
         void*       handle = nullptr; // Win32 HANDLE
+#else
+        int         fd = -1;          // POSIX file descriptor
+#endif
         uint64_t    file_size = 0;
     };
 

@@ -5,9 +5,18 @@
 #define STBI_NO_STDIO
 #include "stb_image.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <wincodec.h>
 #include <winhttp.h>
+#else
+#include <cerrno>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifdef MISTRAL5_HAVE_CURL
+#include <curl/curl.h>
+#endif
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -69,6 +78,7 @@ std::vector<uint8_t> base64_decode(std::string_view b64) {
 
 namespace {
 
+#ifdef _WIN32
 bool decode_wic(std::span<const uint8_t> bytes, RgbImage& out) {
     const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool uninit = (hr_co == S_OK || hr_co == S_FALSE);
@@ -174,6 +184,78 @@ std::vector<uint8_t> http_get(std::string_view url) {
     if (out.empty()) throw std::runtime_error("image URL returned empty body");
     return out;
 }
+#else
+bool decode_wic(std::span<const uint8_t>, RgbImage&) { return false; }
+
+std::vector<uint8_t> http_get(std::string_view url) {
+    constexpr size_t kMaxImageBytes = 64 * 1024 * 1024;
+    std::string url_s(url);
+#ifdef MISTRAL5_HAVE_CURL
+    CURL* curl = curl_easy_init();
+    if (!curl) throw std::runtime_error("curl_easy_init failed");
+    struct CurlGuard { CURL* c; ~CurlGuard() { if (c) curl_easy_cleanup(c); } } cg{curl};
+    struct BufState { std::vector<uint8_t> out; bool overflow = false; } state;
+    auto write_cb = +[](char* ptr, size_t size, size_t nmemb, void* ud) -> size_t {
+        auto* st = static_cast<BufState*>(ud);
+        size_t n = size * nmemb;
+        if (st->out.size() + n > kMaxImageBytes) { st->overflow = true; return 0; }
+        st->out.insert(st->out.end(), reinterpret_cast<uint8_t*>(ptr), reinterpret_cast<uint8_t*>(ptr) + n);
+        return n;
+    };
+    curl_easy_setopt(curl, CURLOPT_URL, url_s.c_str());
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "mistral5/1.0");
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &state);
+    CURLcode res = curl_easy_perform(curl);
+    if (state.overflow) throw std::runtime_error("image download exceeds 64 MB limit");
+    if (res != CURLE_OK) throw std::runtime_error(std::string("failed to fetch image URL: ") + curl_easy_strerror(res));
+    if (state.out.empty()) throw std::runtime_error("image URL returned empty body");
+    return state.out;
+#else
+    // Dependency-free safe POSIX execvp("curl", ...) fallback (zero shell interpolation)
+    int pipefd[2];
+    if (::pipe(pipefd) != 0) throw std::runtime_error("pipe() failed for image download");
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]); ::close(pipefd[1]);
+        throw std::runtime_error("fork() failed for image download");
+    }
+    if (pid == 0) {
+        ::close(pipefd[0]);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::close(pipefd[1]);
+        const char* argv[] = {"curl", "-fsSL", "--max-time", "30", "--max-filesize", "67108864", "--", url_s.c_str(), nullptr};
+        ::execvp("curl", const_cast<char* const*>(argv));
+        ::_exit(127);
+    }
+    ::close(pipefd[1]);
+    std::vector<uint8_t> out;
+    uint8_t tmp[16384];
+    bool overflow = false;
+    for (;;) {
+        ssize_t n = ::read(pipefd[0], tmp, sizeof(tmp));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (out.size() + static_cast<size_t>(n) > kMaxImageBytes) { overflow = true; break; }
+        out.insert(out.end(), tmp, tmp + n);
+    }
+    ::close(pipefd[0]);
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (overflow) throw std::runtime_error("image download exceeds 64 MB limit");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        throw std::runtime_error("failed to fetch image URL via curl (install curl or libcurl4-openssl-dev)");
+    }
+    if (out.empty()) throw std::runtime_error("image URL returned empty body");
+    return out;
+#endif
+}
+#endif
 
 RgbImage resize_pillow_bicubic(const RgbImage& src, int target_w, int target_h) {
     if (src.width == target_w && src.height == target_h) return src;
@@ -307,9 +389,15 @@ std::vector<uint8_t> fetch_image_url(std::string_view url, bool allow_file) {
     if (url.starts_with("http://") || url.starts_with("https://")) return http_get(url);
     if (allow_file) {
         std::string path(url);
+#ifdef _WIN32
         if (path.starts_with("file:///")) path = path.substr(8);
         else if (path.starts_with("file://")) path = path.substr(7);
         std::ifstream f(std::filesystem::path(utf8_to_wide(path)), std::ios::binary | std::ios::ate);
+#else
+        if (path.starts_with("file:///")) path = path.substr(7); // preserve leading '/' on POSIX
+        else if (path.starts_with("file://")) path = path.substr(7);
+        std::ifstream f(std::filesystem::path(path), std::ios::binary | std::ios::ate);
+#endif
         if (!f) throw std::runtime_error("cannot open image file: " + path);
         const std::streamsize sz = f.tellg();
         if (sz <= 0) throw std::runtime_error("empty image file: " + path);

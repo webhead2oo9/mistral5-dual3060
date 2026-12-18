@@ -3,10 +3,14 @@
 #include "cuda_util.h"
 #include "kernels.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <fstream>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -85,10 +89,30 @@ Engine::Engine(const SafetensorsSet& st, const Mistral5Config& c, const EngineOp
     {
         // Dynamically cap prefix cache to <= 25% of remaining free host RAM (min 512 MiB, max 8 GiB)
         // so 64 GiB systems never page/thrash after loading the CPU MXFP4 expert pool.
+        size_t avail_phys = 0;
+        bool have_mem = false;
+#ifdef _WIN32
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
         if (GlobalMemoryStatusEx(&ms)) {
-            size_t quarter = (size_t)(ms.ullAvailPhys / 4ULL);
+            avail_phys = (size_t)ms.ullAvailPhys;
+            have_mem = true;
+        }
+#else
+        std::ifstream mi("/proc/meminfo");
+        std::string key, unit;
+        unsigned long long kb = 0;
+        while (mi >> key >> kb) {
+            std::getline(mi, unit);
+            if (key == "MemAvailable:") {
+                avail_phys = (size_t)(kb * 1024ULL);
+                have_mem = true;
+                break;
+            }
+        }
+#endif
+        if (have_mem) {
+            size_t quarter = avail_phys / 4ULL;
             constexpr size_t kMinCap = 512ULL * 1024 * 1024;
             constexpr size_t kMaxCap = 8ULL * 1024 * 1024 * 1024;
             max_prefix_bytes_ = std::max(kMinCap, std::min(kMaxCap, quarter));

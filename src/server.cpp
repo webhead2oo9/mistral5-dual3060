@@ -1,8 +1,31 @@
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+using m5_sock_t = SOCKET;
+static constexpr m5_sock_t kInvalidSock = INVALID_SOCKET;
+static inline void m5_close_sock(m5_sock_t s) { if (s != kInvalidSock) ::closesocket(s); }
+static constexpr int kSendFlags = 0;
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+using m5_sock_t = int;
+static constexpr m5_sock_t kInvalidSock = -1;
+static inline void m5_close_sock(m5_sock_t s) { if (s != kInvalidSock) ::close(s); }
+#ifdef MSG_NOSIGNAL
+static constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+static constexpr int kSendFlags = 0;
+#endif
+#endif
 
 #include "server.h"
 
@@ -58,27 +81,46 @@ std::string trim_str(std::string_view s) {
     return std::string(s.substr(a, s.find_last_not_of(ws) + 1 - a));
 }
 
-bool send_all(SOCKET sock, std::string_view data) {
+bool send_all(m5_sock_t sock, std::string_view data) {
     while (!data.empty()) {
-        const int n = ::send(sock, data.data(), static_cast<int>(std::min<size_t>(data.size(), 1 << 20)), 0);
+        const auto chunk = std::min<size_t>(data.size(), 1 << 20);
+#ifdef _WIN32
+        const int n = ::send(sock, data.data(), static_cast<int>(chunk), kSendFlags);
         if (n <= 0) return false;
+#else
+        const ssize_t n = ::send(sock, data.data(), chunk, kSendFlags);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+#endif
         data.remove_prefix(static_cast<size_t>(n));
     }
     return true;
+}
+
+int recv_some(m5_sock_t sock, char* buf, size_t cap) {
+    for (;;) {
+#ifdef _WIN32
+        return ::recv(sock, buf, static_cast<int>(cap), 0);
+#else
+        ssize_t n = ::recv(sock, buf, cap, 0);
+        if (n < 0 && errno == EINTR) continue;
+        return static_cast<int>(n);
+#endif
+    }
 }
 
 constexpr const char* kCors = "Access-Control-Allow-Origin: *\r\n"
                               "Access-Control-Allow-Headers: *\r\n"
                               "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 
-void send_json(SOCKET sock, int status, const char* status_text, const Json& body) {
+void send_json(m5_sock_t sock, int status, const char* status_text, const Json& body) {
     const std::string b = body.dump();
     send_all(sock, strfmt("HTTP/1.1 %d %s\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %zu\r\n"
                           "%sConnection: close\r\n\r\n",
                           status, status_text, b.size(), kCors) + b);
 }
 
-void send_error(SOCKET sock, int status, const char* status_text, const std::string& msg,
+void send_error(m5_sock_t sock, int status, const char* status_text, const std::string& msg,
                 const char* type = "invalid_request_error", const char* code = nullptr) {
     Json err = Json::object();
     err.set("message", msg);
@@ -92,7 +134,7 @@ void send_error(SOCKET sock, int status, const char* status_text, const std::str
 
 class EventStream {
 public:
-    explicit EventStream(SOCKET sock) : sock_(sock) {}
+    explicit EventStream(m5_sock_t sock) : sock_(sock) {}
     bool started() const { return started_; }
     bool alive() const { return alive_; }
     bool start() {
@@ -116,12 +158,12 @@ private:
         alive_ = send_all(sock_, strfmt("%zx\r\n", payload.size()) + payload + "\r\n");
         return alive_;
     }
-    SOCKET sock_;
+    m5_sock_t sock_;
     bool   started_ = false;
     bool   alive_   = true;
 };
 
-int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
+int read_http_request(m5_sock_t sock, HttpRequest& req, std::string& err) {
     constexpr size_t kMaxHeader = 64 * 1024;
     constexpr size_t kMaxBody   = 64 * 1024 * 1024;
     std::string buf;
@@ -129,7 +171,7 @@ int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
     size_t hdr_end = std::string::npos;
 
     while (hdr_end == std::string::npos) {
-        int n = ::recv(sock, tmp, sizeof(tmp), 0);
+        int n = recv_some(sock, tmp, sizeof(tmp));
         if (n <= 0) { err = "client closed connection"; return 400; }
         buf.append(tmp, static_cast<size_t>(n));
         hdr_end = buf.find("\r\n\r\n");
@@ -170,7 +212,7 @@ int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
         // Bounded RFC 9112 chunked transfer decoding
         auto ensure_bytes = [&](size_t need) -> bool {
             while (raw_body.size() < need) {
-                int n = ::recv(sock, tmp, sizeof(tmp), 0);
+                int n = recv_some(sock, tmp, sizeof(tmp));
                 if (n <= 0) return false;
                 raw_body.append(tmp, static_cast<size_t>(n));
                 if (raw_body.size() > kMaxBody + 65536) return false;
@@ -182,7 +224,7 @@ int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
         for (;;) {
             size_t crlf = std::string::npos;
             while ((crlf = raw_body.find("\r\n", pos_c)) == std::string::npos) {
-                int n = ::recv(sock, tmp, sizeof(tmp), 0);
+                int n = recv_some(sock, tmp, sizeof(tmp));
                 if (n <= 0) { err = "truncated chunked header"; return 400; }
                 raw_body.append(tmp, static_cast<size_t>(n));
                 if (raw_body.size() - pos_c > 4096) { err = "chunk header too long"; return 400; }
@@ -213,7 +255,7 @@ int read_http_request(SOCKET sock, HttpRequest& req, std::string& err) {
 
     req.body = std::move(raw_body);
     while (req.body.size() < content_len) {
-        int n = ::recv(sock, tmp, sizeof(tmp), 0);
+        int n = recv_some(sock, tmp, sizeof(tmp));
         if (n <= 0) { err = "truncated body"; return 400; }
         req.body.append(tmp, static_cast<size_t>(n));
     }
@@ -354,11 +396,15 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                const Tokenizer& tok,
                const ServerOptions& opts)
 {
+#ifdef _WIN32
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         throw std::runtime_error("WSAStartup failed");
     }
     struct WsaGuard { ~WsaGuard() { WSACleanup(); } } wg;
+#else
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
 
     std::unique_ptr<Engine> eng = make_engine();
     const int max_slots = eng->n_slots();
@@ -703,13 +749,13 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
         }
     } sched_guard{stop_sched, sched_cv, sched_thread};
 
-    SOCKET listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (listen_sock == INVALID_SOCKET) {
+    m5_sock_t listen_sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (listen_sock == kInvalidSock) {
         throw std::runtime_error("socket() failed");
     }
     struct ListenGuard {
-        SOCKET s;
-        ~ListenGuard() { if (s != INVALID_SOCKET) ::closesocket(s); }
+        m5_sock_t s;
+        ~ListenGuard() { m5_close_sock(s); }
     } listen_guard{listen_sock};
 
     int yes = 1;
@@ -717,7 +763,7 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<u_short>(opts.port));
+    addr.sin_port = htons(static_cast<uint16_t>(opts.port));
     if (opts.host == "0.0.0.0" || opts.host.empty()) {
         addr.sin_addr.s_addr = INADDR_ANY;
     } else if (::inet_pton(AF_INET, opts.host.c_str(), &addr.sin_addr) != 1) {
@@ -735,8 +781,8 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
                 opts.vision ? "enabled" : "off");
     std::fflush(stdout);
 
-    auto handle_client = [&](SOCKET client) {
-        struct SockGuard { SOCKET s; ~SockGuard() { if (s != INVALID_SOCKET) ::closesocket(s); } } sg{client};
+    auto handle_client = [&](m5_sock_t client) {
+        struct SockGuard { m5_sock_t s; ~SockGuard() { m5_close_sock(s); } } sg{client};
 
         HttpRequest req;
         std::string rerr;
@@ -1121,14 +1167,14 @@ int run_server(std::function<std::unique_ptr<Engine>()> make_engine,
     };
 
     for (;;) {
-        SOCKET client = ::accept(listen_sock, nullptr, nullptr);
-        if (client == INVALID_SOCKET) continue;
+        m5_sock_t client = ::accept(listen_sock, nullptr, nullptr);
+        if (client == kInvalidSock) continue;
         try {
             std::thread(handle_client, client).detach();
         } catch (const std::exception& ex) {
             send_error(client, 503, "Service Unavailable",
                        std::string("failed to spawn worker thread: ") + ex.what(), "server_error");
-            ::closesocket(client);
+            m5_close_sock(client);
         }
     }
 

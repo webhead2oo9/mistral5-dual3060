@@ -2,10 +2,17 @@
 #include "common.h"
 #include "cuda_util.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fstream>
+#include <string>
+#include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -292,9 +299,21 @@ void Weights::load(const SafetensorsSet& st, const Mistral5Config& c, const Load
     cpu_pool_pinned = false;
     if (n_experts_cpu > 0) {
         cpu_pool_bytes = (size_t)n_experts_cpu * exp_bytes;
+#ifdef _WIN32
         h_pool_cpu = (uint8_t*)VirtualAlloc(nullptr, cpu_pool_bytes,
                                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!h_pool_cpu) throw std::runtime_error("VirtualAlloc failed for CPU MXFP4 pool");
+#else
+        void* p = ::mmap(nullptr, cpu_pool_bytes, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            throw std::runtime_error(strfmt("mmap failed for CPU MXFP4 pool (%s)", std::strerror(errno)));
+        }
+#ifdef MADV_HUGEPAGE
+        ::madvise(p, cpu_pool_bytes, MADV_HUGEPAGE);
+#endif
+        h_pool_cpu = static_cast<uint8_t*>(p);
+#endif
     }
 
     CUDA_CHECK(cudaSetDevice(0));
@@ -371,16 +390,36 @@ void Weights::load(const SafetensorsSet& st, const Mistral5Config& c, const Load
 
     CUDA_CHECK(cudaSetDevice(0));
     if (h_pool_cpu && cpu_pool_bytes > 0) {
+        size_t avail_phys = 0;
+        bool have_mem = false;
+#ifdef _WIN32
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
-        const bool have_mem = (GlobalMemoryStatusEx(&ms) != 0);
+        if (GlobalMemoryStatusEx(&ms) != 0) {
+            avail_phys = (size_t)ms.ullAvailPhys;
+            have_mem = true;
+        }
+#else
+        std::ifstream mi("/proc/meminfo");
+        std::string key;
+        unsigned long long kb = 0;
+        std::string unit;
+        while (mi >> key >> kb) {
+            std::getline(mi, unit);
+            if (key == "MemAvailable:") {
+                avail_phys = (size_t)(kb * 1024ULL);
+                have_mem = true;
+                break;
+            }
+        }
+#endif
         constexpr size_t kMinFreeRamForPin = 10ULL * 1024 * 1024 * 1024; // keep >=10 GiB unpinned for OS/apps
         if (!opts.pin_cpu_pool) {
             cpu_pool_pinned = false;
-        } else if (have_mem && ms.ullAvailPhys < kMinFreeRamForPin) {
+        } else if (have_mem && avail_phys < kMinFreeRamForPin) {
             cpu_pool_pinned = false;
             std::printf("[weights] skipping CPU pool pinning (avail RAM %.1f GiB < 10.0 GiB); using staged DMA\n",
-                        ms.ullAvailPhys / kGiB);
+                        avail_phys / kGiB);
         } else {
             cudaError_t reg_err = cudaHostRegister(h_pool_cpu, cpu_pool_bytes, cudaHostRegisterPortable);
             if (reg_err == cudaSuccess) {
@@ -388,6 +427,10 @@ void Weights::load(const SafetensorsSet& st, const Mistral5Config& c, const Load
             } else {
                 cudaGetLastError(); // clear non-fatal error; fall back to staged DMA
                 cpu_pool_pinned = false;
+#ifndef _WIN32
+                std::printf("[weights] cudaHostRegister skipped (%s); using staged DMA (for zero-copy DMA set 'memlock unlimited' in /etc/security/limits.conf)\n",
+                            cudaGetErrorString(reg_err));
+#endif
             }
         }
     }
@@ -421,7 +464,11 @@ void Weights::free_all() {
             cudaHostUnregister(h_pool_cpu);
             cpu_pool_pinned = false;
         }
+#ifdef _WIN32
         VirtualFree(h_pool_cpu, 0, MEM_RELEASE);
+#else
+        ::munmap(h_pool_cpu, cpu_pool_bytes);
+#endif
         h_pool_cpu = nullptr;
         cpu_pool_bytes = 0;
     }

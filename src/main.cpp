@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -98,11 +99,12 @@ static bool test_chat_and_parser() {
 static int run_parity(const std::string& model_dir, EngineOptions eopts) {
     if (!test_chat_and_parser()) return 1;
 
-    auto c = Mistral5Config::load_params_json(model_dir + "\\params.json");
+    const std::filesystem::path mdir(model_dir);
+    auto c = Mistral5Config::load_params_json((mdir / "params.json").string());
     SafetensorsSet st;
     st.open_dir(model_dir);
 
-    std::ifstream mf(model_dir + "\\ref_meta.json");
+    std::ifstream mf(mdir / "ref_meta.json");
     std::string mtxt((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
     Json meta;
     std::string err;
@@ -110,8 +112,8 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
 
     std::vector<int32_t> tokens;
     for (const auto& t : meta.find("tokens")->arr) tokens.push_back((int32_t)t.as_int());
-    auto ref_logits = read_f32_bin(model_dir + "\\ref_logits.bin");
-    auto ref_mtp    = read_f32_bin(model_dir + "\\ref_mtp_logits.bin");
+    auto ref_logits = read_f32_bin((mdir / "ref_logits.bin").string());
+    auto ref_mtp    = read_f32_bin((mdir / "ref_mtp_logits.bin").string());
 
     const int V = c.vocab_size;
     const int T = (int)tokens.size();
@@ -135,7 +137,7 @@ static int run_parity(const std::string& model_dir, EngineOptions eopts) {
     for (int pos = 0; pos < T; ++pos) {
         if (pos == T - 1) {
             eng.set_block_hook([&](int blk, int lid, const std::vector<float>& R) {
-                std::string dp = strfmt("%s\\ref_blk%d_lid%d.bin", model_dir.c_str(), blk, lid);
+                std::string dp = (mdir / strfmt("ref_blk%d_lid%d.bin", blk, lid)).string();
                 auto ref_r = read_f32_bin(dp);
                 if (ref_r.size() != R.size()) {
                     throw std::runtime_error(strfmt("block ref size mismatch (%zu vs %zu) in %s", ref_r.size(), R.size(), dp.c_str()));
@@ -494,9 +496,10 @@ int main(int argc, char** argv) {
             return run_parity(model_dir, eopts);
         }
 
-        auto c = Mistral5Config::load_params_json(model_dir + "\\params.json");
+        const std::filesystem::path mdir(model_dir);
+        auto c = Mistral5Config::load_params_json((mdir / "params.json").string());
         Tokenizer tok;
-        tok.load_tekken_json(model_dir + "\\tekken.json");
+        tok.load_tekken_json((mdir / "tekken.json").string());
         std::printf("[tokenizer] loaded vocab=%d special=%d bos=%d eos=%d\n",
                     tok.vocab_size(), tok.num_special(), tok.bos_id(), tok.eos_id());
 
