@@ -1,0 +1,17 @@
+build/
+data/
+models/
+*.exe
+*.obj
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.bin
+*.log
+*.safetensors
+__pycache__/
+*.pyc
+.vs/
+.DS_Store
+compile_commands.json
